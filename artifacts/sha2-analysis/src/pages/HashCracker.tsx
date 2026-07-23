@@ -1,7 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Crosshair, Shield, Target, Zap, Lock, CheckCircle2, Clock, Activity, Hash, Square } from 'lucide-react';
-import { hashString } from '@/lib/webcrypto';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Crosshair, Square, Zap, CheckCircle2, AlertCircle, Type } from 'lucide-react';
 import { cn } from '@/lib/utils';
+
+const MAX_CHARS = 40;
 
 const WORDLIST = [
   "password","123456","12345678","qwerty","abc123","monkey","1234567","letmein","trustno1",
@@ -25,27 +26,11 @@ const WORDLIST = [
   "sha2","sha1","md5","aes","rsa","ecc","dsa","hmac","pbkdf","bcrypt"
 ];
 
-const SHA256_CHALLENGES = [
-  { id: 1, plaintext: "hello", variant: "SHA-256" as const },
-  { id: 2, plaintext: "sha256", variant: "SHA-256" as const },
-  { id: 3, plaintext: "crypto", variant: "SHA-256" as const },
-  { id: 4, plaintext: "abc", variant: "SHA-256" as const },
-  { id: 5, plaintext: "pass", variant: "SHA-256" as const },
-];
-
-const SHA512_CHALLENGES = [
-  { id: 6, plaintext: "secret", variant: "SHA-512" as const },
-  { id: 7, plaintext: "hash", variant: "SHA-512" as const },
-  { id: 8, plaintext: "test", variant: "SHA-512" as const },
-  { id: 9, plaintext: "key", variant: "SHA-512" as const },
-  { id: 10, plaintext: "fox", variant: "SHA-512" as const },
-];
-
 function* bruteGen(charset: string, maxLen: number): Generator<string> {
   for (let len = 1; len <= maxLen; len++) {
     const indices = new Array(len).fill(0);
     while (true) {
-      yield indices.map(i => charset[i]).join('');
+      yield indices.map((i: number) => charset[i]).join('');
       let pos = len - 1;
       while (pos >= 0 && indices[pos] === charset.length - 1) {
         indices[pos] = 0;
@@ -58,7 +43,7 @@ function* bruteGen(charset: string, maxLen: number): Generator<string> {
 }
 
 const pullChunk = (gen: Generator<string>, size: number): string[] => {
-  const chunk = [];
+  const chunk: string[] = [];
   for (let i = 0; i < size; i++) {
     const next = gen.next();
     if (next.done) break;
@@ -67,424 +52,425 @@ const pullChunk = (gen: Generator<string>, size: number): string[] => {
   return chunk;
 };
 
-const stages = [
-  {
-    id: 1,
-    name: 'DICTIONARY',
-    desc: 'Preimage weakness: predictable input space',
-    chunkSize: 50,
-    getGen: function* () { for (const w of WORDLIST) yield w; }
-  },
-  {
-    id: 2,
-    name: 'BRUTE a-z',
-    desc: 'Brute force feasibility: short output prefix constraint',
-    chunkSize: 100,
-    getGen: function* () { yield* bruteGen("abcdefghijklmnopqrstuvwxyz", 5); }
-  },
-  {
-    id: 3,
-    name: 'BRUTE ALNUM',
-    desc: 'Reduced entropy: limited charset × length',
-    chunkSize: 100,
-    getGen: function* () { yield* bruteGen("abcdefghijklmnopqrstuvwxyz0123456789", 4); }
-  },
-  {
-    id: 4,
-    name: 'BRUTE EXT',
-    desc: 'Exhaustive space: constrained search domain',
-    chunkSize: 200,
-    getGen: function* () { yield* bruteGen("abcdefghijklmnopqrstuvwxyz0123456789!@#$%", 3); }
-  }
-];
-
+const HEX_LOOKUP = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const encoder = new TextEncoder();
-const byteToHex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
-async function fastBatchHash(variant: 'SHA-256' | 'SHA-512', words: string[]) {
-  return Promise.all(words.map(async w => {
-    const buf = await crypto.subtle.digest(variant, encoder.encode(w));
-    const bytes = new Uint8Array(buf);
-    let s = '';
-    for (let i = 0; i < bytes.length; i++) s += byteToHex[bytes[i]];
-    return s;
-  }));
+async function fastHash(text: string, variant: 'SHA-256' | 'SHA-512'): Promise<string> {
+  const buf = await crypto.subtle.digest(variant, encoder.encode(text));
+  const bytes = new Uint8Array(buf);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) hex += HEX_LOOKUP[bytes[i]];
+  return hex;
 }
 
-const sleep = () => new Promise(r => setTimeout(r, 0));
+interface CrackStats {
+  stageId: number;
+  stageName: string;
+  currentGuess: string;
+  attempts: number;
+  elapsedMs: number;
+}
 
-type ChallengeState = {
-  id: number;
-  variant: 'SHA-256' | 'SHA-512';
-  targetPlaintext: string;
-  hash: string;
-  status: 'LOCKED' | 'RUNNING' | 'CRACKED';
-  result?: {
-    plaintext: string;
-    stage: string;
-    attempts: number;
-    timeMs: number;
-    exploit: string;
-  };
-};
+interface CrackResult {
+  plaintext: string;
+  stageName: string;
+  stageDesc: string;
+  attempts: number;
+  elapsedMs: number;
+}
 
-export default function HashCracker() {
-  const [challenges, setChallenges] = useState<ChallengeState[]>([]);
-  const [activeChallengeId, setActiveChallengeId] = useState<number | null>(null);
-  const [isBatchRunning, setIsBatchRunning] = useState(false);
-  
-  const [liveStats, setLiveStats] = useState<{
-    stageId: number;
-    stageName: string;
-    currentGuess: string;
-    attempts: number;
-    elapsedMs: number;
-  } | null>(null);
-  
-  const cancelRef = useRef<boolean>(false);
-  const challengesRef = useRef(challenges);
-  
-  const [globalStats, setGlobalStats] = useState({
-    totalAttempts: 0,
-    crackedCount: 0,
-    totalTimeMs: 0
+type PanelStatus = 'idle' | 'running' | 'cracked' | 'failed';
+
+interface PanelState {
+  input: string;
+  liveHash: string;
+  status: PanelStatus;
+  stats: CrackStats | null;
+  result: CrackResult | null;
+}
+
+function CrackerPanel({ variant }: { variant: 'SHA-256' | 'SHA-512' }) {
+  const isCyan = variant === 'SHA-256';
+  const accentClass = isCyan ? 'text-cyan-400' : 'text-violet-400';
+  const borderAccent = isCyan ? 'border-cyan-500/40' : 'border-violet-500/40';
+  const bgAccent = isCyan ? 'bg-cyan-500/5' : 'bg-violet-500/5';
+  const badgeBg = isCyan ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30' : 'bg-violet-500/10 text-violet-400 border-violet-500/30';
+  const btnClass = isCyan
+    ? 'bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-400 border-cyan-500/30 hover:border-cyan-500/60'
+    : 'bg-violet-500/10 hover:bg-violet-500/20 text-violet-400 border-violet-500/30 hover:border-violet-500/60';
+
+  const [state, setState] = useState<PanelState>({
+    input: '',
+    liveHash: '',
+    status: 'idle',
+    stats: null,
+    result: null,
   });
 
+  const cancelRef = useRef(false);
+  const hashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Live hash as user types (debounced 120ms)
   useEffect(() => {
-    challengesRef.current = challenges;
-  }, [challenges]);
+    if (hashTimerRef.current) clearTimeout(hashTimerRef.current);
+    if (!state.input) {
+      setState(s => ({ ...s, liveHash: '' }));
+      return;
+    }
+    hashTimerRef.current = setTimeout(async () => {
+      const h = await fastHash(state.input, variant);
+      setState(s => ({ ...s, liveHash: h }));
+    }, 120);
+    return () => { if (hashTimerRef.current) clearTimeout(hashTimerRef.current); };
+  }, [state.input, variant]);
 
-  useEffect(() => {
-    let mounted = true;
-    async function init() {
-      const loaded: ChallengeState[] = [];
-      
-      for (const t of SHA256_CHALLENGES) {
-        const res = await hashString(t.variant, t.plaintext);
-        loaded.push({ id: t.id, variant: t.variant, targetPlaintext: t.plaintext, hash: res.hex, status: 'LOCKED' });
-      }
-      for (const t of SHA512_CHALLENGES) {
-        const res = await hashString(t.variant, t.plaintext);
-        loaded.push({ id: t.id, variant: t.variant, targetPlaintext: t.plaintext, hash: res.hex, status: 'LOCKED' });
-      }
-      
-      if (mounted) setChallenges(loaded);
-    }
-    init();
-    return () => { mounted = false; };
-  }, []);
-
-  const runCrack = async (challengeToRun: ChallengeState) => {
-    if (activeChallengeId) return;
-    cancelRef.current = false;
-    setActiveChallengeId(challengeToRun.id);
-    
-    setChallenges(prev => prev.map(c => c.id === challengeToRun.id ? { ...c, status: 'RUNNING' } : c));
-    
-    let totalAttempts = 0;
-    const startTime = performance.now();
-    let cracked = false;
-    let lastUiUpdate = 0;
-    
-    for (const stage of stages) {
-      if (cancelRef.current) break;
-      
-      const gen = stage.getGen();
-      
-      while (true) {
-        if (cancelRef.current) break;
-        
-        const chunk = pullChunk(gen, stage.chunkSize);
-        if (chunk.length === 0) break;
-        
-        const hashes = await fastBatchHash(challengeToRun.variant, chunk);
-        
-        let foundIndex = -1;
-        for (let i = 0; i < hashes.length; i++) {
-          if (hashes[i] === challengeToRun.hash) {
-            foundIndex = i;
-            break;
-          }
-        }
-        
-        totalAttempts += chunk.length;
-        const now = performance.now();
-        
-        if (now - lastUiUpdate > 50 || foundIndex !== -1) {
-          setLiveStats({
-            stageId: stage.id,
-            stageName: stage.name,
-            currentGuess: chunk[chunk.length - 1],
-            attempts: totalAttempts,
-            elapsedMs: now - startTime
-          });
-          lastUiUpdate = now;
-        }
-        
-        if (foundIndex !== -1) {
-          const elapsed = performance.now() - startTime;
-          const plaintext = chunk[foundIndex];
-          const attemptsToFind = totalAttempts - chunk.length + foundIndex + 1;
-          
-          setChallenges(prev => prev.map(c => 
-            c.id === challengeToRun.id ? {
-              ...c,
-              status: 'CRACKED',
-              result: { plaintext, stage: stage.name, attempts: attemptsToFind, timeMs: elapsed, exploit: stage.desc }
-            } : c
-          ));
-          
-          setGlobalStats(prev => ({
-            totalAttempts: prev.totalAttempts + attemptsToFind,
-            crackedCount: prev.crackedCount + 1,
-            totalTimeMs: prev.totalTimeMs + elapsed
-          }));
-          
-          cracked = true;
-          break;
-        }
-        
-        await sleep();
-      }
-      if (cracked) break;
-    }
-    
-    if (!cracked && !cancelRef.current) {
-      setChallenges(prev => prev.map(c => c.id === challengeToRun.id ? { ...c, status: 'LOCKED' } : c));
-    } else if (cancelRef.current) {
-      setChallenges(prev => prev.map(c => (c.id === challengeToRun.id && c.status === 'RUNNING') ? { ...c, status: 'LOCKED' } : c));
-    }
-    
-    setActiveChallengeId(null);
-    setLiveStats(null);
-  };
-
-  const runAll = async (variant: 'SHA-256' | 'SHA-512') => {
-    if (activeChallengeId || isBatchRunning) return;
-    cancelRef.current = false;
-    setIsBatchRunning(true);
-    
-    const toRun = challengesRef.current.filter(c => c.variant === variant && c.status !== 'CRACKED');
-    for (const c of toRun) {
-      if (cancelRef.current) break;
-      await runCrack(c);
-    }
-    
-    setIsBatchRunning(false);
+  const handleInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = e.target.value.slice(0, MAX_CHARS);
+    setState(s => ({ ...s, input: val, result: null, status: 'idle', stats: null }));
   };
 
   const stopCracking = () => {
     cancelRef.current = true;
   };
 
-  const isCracking = !!activeChallengeId || isBatchRunning;
+  const runCracker = useCallback(async () => {
+    if (!state.liveHash || state.status === 'running') return;
+    cancelRef.current = false;
 
-  const renderCard = (c: ChallengeState) => {
-    const isRunning = c.status === 'RUNNING';
-    const isCracked = c.status === 'CRACKED';
-    const themeClass = c.variant === 'SHA-256' ? 'text-sha256' : 'text-sha512';
-    const borderClass = c.variant === 'SHA-256' ? 'border-sha256/20' : 'border-sha512/20';
-    
-    return (
-      <div 
-        key={c.id} 
-        className={cn(
-          "relative rounded-lg border bg-card overflow-hidden transition-all duration-300",
-          isRunning ? "border-amber-500 shadow-[0_0_15px_rgba(245,158,11,0.2)]" : "border-border",
-          isCracked ? "border-success shadow-[0_0_15px_rgba(16,185,129,0.15)]" : ""
-        )}
-      >
-        <div className="p-4">
-          <div className="flex justify-between items-start mb-3">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-mono font-bold text-muted-foreground">#{c.id}</span>
-              <span className={cn("text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-background border", borderClass, themeClass)}>
-                {c.variant}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              {isRunning && <span className="text-xs font-bold text-amber-500 animate-pulse flex items-center gap-1"><Activity size={12}/> RUNNING</span>}
-              {isCracked && <span className="text-xs font-bold text-success flex items-center gap-1"><CheckCircle2 size={12}/> CRACKED</span>}
-              {!isRunning && !isCracked && <span className="text-xs font-bold text-muted-foreground flex items-center gap-1"><Lock size={12}/> LOCKED</span>}
-            </div>
-          </div>
-          
-          <div className="font-mono text-xs text-muted-foreground bg-background p-2 rounded border border-border/50 break-all mb-4">
-            {c.hash.substring(0, 32)}<span className="opacity-50">...</span>
-          </div>
-          
-          {isCracked && c.result ? (
-            <div className="mt-4 pt-4 border-t border-border/50 space-y-3">
-              <div className="flex items-center gap-3">
-                <span className="text-xs text-muted-foreground">PLAINTEXT:</span>
-                <span className="text-lg font-mono font-bold text-success">{c.result.plaintext}</span>
-              </div>
-              
-              <div className="font-mono text-[10px] break-all bg-success/10 text-success p-2 rounded border border-success/30">
-                {c.hash}
-              </div>
-              
-              <div className="flex flex-wrap gap-2 pt-1">
-                <span className="text-[10px] font-mono px-2 py-1 rounded bg-success/10 text-success border border-success/20">
-                  {c.result.stage}
-                </span>
-                <span className="text-[10px] font-mono px-2 py-1 rounded bg-background border border-border text-muted-foreground">
-                  <Clock size={10} className="inline mr-1 mb-0.5" />
-                  {(c.result.timeMs / 1000).toFixed(2)}s
-                </span>
-                <span className="text-[10px] font-mono px-2 py-1 rounded bg-background border border-border text-muted-foreground">
-                  <Hash size={10} className="inline mr-1 mb-0.5" />
-                  {c.result.attempts.toLocaleString()} tries
-                </span>
-              </div>
-              <div className="text-[10px] text-muted-foreground/80 flex items-start gap-1.5 mt-2">
-                <Zap size={12} className="text-success shrink-0 mt-0.5" />
-                <span>{c.result.exploit}</span>
-              </div>
-            </div>
-          ) : (
-            <button
-              onClick={() => runCrack(c)}
-              disabled={isCracking}
-              className="w-full py-2 bg-primary/10 hover:bg-primary/20 text-primary font-bold text-xs rounded transition-colors disabled:opacity-30 disabled:hover:bg-primary/10 flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
-            >
-              <Crosshair size={14} /> CRACK IT
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  };
+    setState(s => ({ ...s, status: 'running', result: null, stats: null }));
+
+    const target = state.liveHash;
+    const startTime = performance.now();
+
+    const crackerStages = [
+      {
+        id: 1, name: 'DICTIONARY', chunkSize: 50,
+        desc: 'Preimage weakness: predictable input space',
+        getGen: function* () { for (const w of WORDLIST) yield w; }
+      },
+      {
+        id: 2, name: 'BRUTE a–z', chunkSize: 100,
+        desc: 'Brute force: exhaustive lowercase search',
+        getGen: function* () { yield* bruteGen('abcdefghijklmnopqrstuvwxyz', 5); }
+      },
+      {
+        id: 3, name: 'BRUTE a–z0–9', chunkSize: 100,
+        desc: 'Reduced entropy: limited charset × length',
+        getGen: function* () { yield* bruteGen('abcdefghijklmnopqrstuvwxyz0123456789', 4); }
+      },
+      {
+        id: 4, name: 'BRUTE EXT', chunkSize: 200,
+        desc: 'Exhaustive space: constrained search domain',
+        getGen: function* () { yield* bruteGen('abcdefghijklmnopqrstuvwxyz0123456789!@#$%', 3); }
+      },
+    ];
+
+    let totalAttempts = 0;
+
+    for (const stage of crackerStages) {
+      if (cancelRef.current) break;
+      const gen = stage.getGen();
+
+      while (true) {
+        if (cancelRef.current) break;
+        const chunk = pullChunk(gen, stage.chunkSize);
+        if (chunk.length === 0) break;
+
+        for (const candidate of chunk) {
+          if (cancelRef.current) break;
+          totalAttempts++;
+          const h = await fastHash(candidate, variant);
+          const elapsed = performance.now() - startTime;
+
+          setState(s => ({
+            ...s,
+            stats: {
+              stageId: stage.id,
+              stageName: stage.name,
+              currentGuess: candidate,
+              attempts: totalAttempts,
+              elapsedMs: elapsed,
+            }
+          }));
+
+          if (h === target) {
+            setState(s => ({
+              ...s,
+              status: 'cracked',
+              stats: null,
+              result: {
+                plaintext: candidate,
+                stageName: stage.name,
+                stageDesc: stage.desc,
+                attempts: totalAttempts,
+                elapsedMs: elapsed,
+              }
+            }));
+            return;
+          }
+        }
+
+        await new Promise(r => setTimeout(r, 0));
+      }
+
+      if (cancelRef.current) break;
+    }
+
+    if (!cancelRef.current) {
+      setState(s => ({ ...s, status: 'failed', stats: null }));
+    } else {
+      setState(s => ({ ...s, status: 'idle', stats: null }));
+    }
+  }, [state.liveHash, state.status, variant]);
+
+  const charCount = state.input.length;
+  const isNearLimit = charCount >= MAX_CHARS - 5;
+  const canCrack = state.liveHash.length > 0 && state.status !== 'running';
 
   return (
-    <div className="pb-32">
-      <div className="mb-8">
-        <h1 className="text-3xl font-bold font-mono tracking-tight flex items-center gap-3 text-foreground mb-2">
-          <Target className="text-primary size-8" />
-          HASH CRACKER
-        </h1>
-        <p className="text-muted-foreground max-w-2xl text-sm">
-          Combined attack engine — dictionary, brute force, and entropy analysis fused to recover plaintext.
-          Pushing SHA-2 to its practical limit by exploiting predictable input spaces.
-        </p>
+    <div className={cn('rounded-lg border flex flex-col gap-0 overflow-hidden', borderAccent, bgAccent)}>
+      {/* Header */}
+      <div className={cn('flex items-center gap-2 px-4 py-3 border-b', borderAccent)}>
+        <span className={cn('font-mono text-xs font-bold tracking-widest border rounded px-2 py-0.5', badgeBg)}>
+          {variant}
+        </span>
+        <span className="text-xs text-muted-foreground ml-auto">
+          Enter text to hash and crack
+        </span>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-        <div className="space-y-4">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-lg font-mono font-bold text-sha256 flex items-center gap-2">
-              <Shield size={18} /> SHA-256 CHALLENGES
-            </h2>
-            <button 
-              onClick={() => runAll('SHA-256')}
-              disabled={isCracking}
-              className="text-xs font-bold px-3 py-1.5 bg-sha256/10 text-sha256 rounded border border-sha256/20 hover:bg-sha256/20 transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-            >
-              RUN ALL SHA-256
-            </button>
+      <div className="p-4 flex flex-col gap-4">
+        {/* Input */}
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between">
+            <label className="text-xs text-muted-foreground flex items-center gap-1.5">
+              <Type size={11} />
+              PLAINTEXT INPUT
+            </label>
+            <span className={cn('text-xs font-mono font-bold', isNearLimit ? 'text-amber-400' : 'text-muted-foreground')}>
+              {charCount} / {MAX_CHARS}
+            </span>
           </div>
-          <div className="flex flex-col gap-4">
-            {challenges.filter(c => c.variant === 'SHA-256').map(renderCard)}
+          <div className="relative">
+            <input
+              type="text"
+              maxLength={MAX_CHARS}
+              value={state.input}
+              onChange={handleInput}
+              disabled={state.status === 'running'}
+              placeholder="Type your text here..."
+              data-testid={`input-plaintext-${variant}`}
+              className={cn(
+                'w-full bg-background border rounded px-3 py-2.5 font-mono text-sm',
+                'placeholder:text-muted-foreground/40 outline-none transition-colors',
+                'disabled:opacity-50 disabled:cursor-not-allowed',
+                isCyan ? 'border-cyan-500/30 focus:border-cyan-500/70 text-cyan-100' : 'border-violet-500/30 focus:border-violet-500/70 text-violet-100'
+              )}
+            />
+            {/* Character bar */}
+            <div className="absolute bottom-0 left-0 right-0 h-0.5 rounded-b overflow-hidden">
+              <div
+                className={cn('h-full transition-all duration-200', isNearLimit ? 'bg-amber-400' : isCyan ? 'bg-cyan-500' : 'bg-violet-500')}
+                style={{ width: `${(charCount / MAX_CHARS) * 100}%` }}
+              />
+            </div>
           </div>
         </div>
 
-        <div className="space-y-4">
-          <div className="flex items-center justify-between mb-4">
-            <h2 className="text-lg font-mono font-bold text-sha512 flex items-center gap-2">
-              <Shield size={18} /> SHA-512 CHALLENGES
-            </h2>
-            <button 
-              onClick={() => runAll('SHA-512')}
-              disabled={isCracking}
-              className="text-xs font-bold px-3 py-1.5 bg-sha512/10 text-sha512 rounded border border-sha512/20 hover:bg-sha512/20 transition-colors disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-            >
-              RUN ALL SHA-512
-            </button>
-          </div>
-          <div className="flex flex-col gap-4">
-            {challenges.filter(c => c.variant === 'SHA-512').map(renderCard)}
-          </div>
-        </div>
-      </div>
-
-      <div className="fixed bottom-0 left-64 right-0 border-t border-border bg-background/90 backdrop-blur-md z-40 p-4">
-        <div className="max-w-6xl mx-auto flex items-center justify-between">
-          <div className="flex gap-8">
-            <div className="flex flex-col">
-              <span className="text-[10px] text-muted-foreground font-mono">TOTAL ATTEMPTS</span>
-              <span className="text-sm font-bold font-mono text-primary">{globalStats.totalAttempts.toLocaleString()}</span>
-            </div>
-            <div className="flex flex-col">
-              <span className="text-[10px] text-muted-foreground font-mono">SUCCESS RATE</span>
-              <span className="text-sm font-bold font-mono text-success">
-                {challenges.length ? Math.round((globalStats.crackedCount / challenges.length) * 100) : 0}%
+        {/* Live Hash Display */}
+        <div className="flex flex-col gap-1.5">
+          <label className="text-xs text-muted-foreground">LIVE HASH OUTPUT</label>
+          <div className={cn('rounded border px-3 py-2.5 min-h-[52px] font-mono text-xs break-all leading-relaxed transition-all',
+            state.liveHash ? 'border-border bg-background/60' : 'border-border/30 bg-background/20'
+          )}>
+            {state.liveHash ? (
+              <span className={cn('opacity-90', isCyan ? 'text-cyan-300' : 'text-violet-300')}>
+                {state.liveHash}
               </span>
-            </div>
-            <div className="flex flex-col">
-              <span className="text-[10px] text-muted-foreground font-mono">AVG TIME</span>
-              <span className="text-sm font-bold font-mono">
-                {globalStats.crackedCount ? (globalStats.totalTimeMs / globalStats.crackedCount / 1000).toFixed(2) : '0.00'}s
+            ) : (
+              <span className="text-muted-foreground/30 italic text-[11px]">
+                Hash will appear as you type...
               </span>
-            </div>
+            )}
           </div>
-          
-          {liveStats && (
-            <div className="flex-1 max-w-xl mx-8 bg-panel border border-border rounded p-3 flex flex-col gap-2 relative overflow-hidden">
-              <div className="flex justify-between items-center text-[10px] font-mono relative z-10">
-                <span className="text-amber-500 font-bold animate-pulse flex items-center gap-1">
-                  <Activity size={10} /> SCANNING...
-                </span>
-                <span className="text-muted-foreground font-bold border border-border px-1.5 py-0.5 rounded bg-background/50">
-                  STAGE {liveStats.stageId}/4: {liveStats.stageName}
-                </span>
-              </div>
-              
-              <div className="flex items-center gap-4 text-xs font-mono relative z-10">
-                <div className="flex-1 bg-background border border-border rounded px-2 py-1.5 flex items-center overflow-hidden">
-                  <span className="text-muted-foreground mr-2 shrink-0">&gt;</span>
-                  <span className="text-primary font-bold text-sm tracking-wider truncate">
-                    {liveStats.currentGuess}
-                  </span>
-                </div>
-                
-                <div className="flex gap-4 shrink-0">
-                  <div className="flex flex-col items-end">
-                    <span className="text-[9px] text-muted-foreground">ATTEMPTS</span>
-                    <span className="font-bold">{liveStats.attempts.toLocaleString()}</span>
-                  </div>
-                  <div className="flex flex-col items-end w-20">
-                    <span className="text-[9px] text-muted-foreground">SPEED</span>
-                    <span className="font-bold text-amber-500">{Math.floor(liveStats.attempts / Math.max(0.001, liveStats.elapsedMs / 1000)).toLocaleString()} H/s</span>
-                  </div>
-                  <div className="flex flex-col items-end w-12">
-                    <span className="text-[9px] text-muted-foreground">ELAPSED</span>
-                    <span className="font-bold">{(liveStats.elapsedMs / 1000).toFixed(1)}s</span>
-                  </div>
-                </div>
-              </div>
-              
-              <div className="w-full h-1 bg-background rounded-full overflow-hidden mt-1 relative z-10">
-                 <div 
-                   className={cn("h-full transition-all duration-300", 
-                     liveStats.stageId === 1 ? "bg-primary" : 
-                     liveStats.stageId === 2 ? "bg-amber-500" :
-                     liveStats.stageId === 3 ? "bg-secondary" : "bg-destructive"
-                   )} 
-                   style={{ width: `${(liveStats.stageId / 4) * 100}%` }} 
-                 />
-              </div>
+          {state.liveHash && (
+            <div className="flex gap-3 text-[10px] text-muted-foreground">
+              <span>{variant === 'SHA-256' ? '256' : '512'} bits</span>
+              <span>{variant === 'SHA-256' ? '64' : '128'} hex chars</span>
+              <span>{charCount} input bytes</span>
             </div>
           )}
+        </div>
 
-          <div className="shrink-0">
-             <button 
-               onClick={stopCracking} 
-               disabled={!isCracking}
-               className="p-2 bg-destructive/10 text-destructive hover:bg-destructive/20 rounded border border-destructive/20 disabled:opacity-30 transition-colors disabled:cursor-not-allowed cursor-pointer"
-             >
-               <Square size={16} />
-             </button>
+        {/* Action Buttons */}
+        <div className="flex gap-2">
+          <button
+            onClick={runCracker}
+            disabled={!canCrack}
+            data-testid={`btn-crack-${variant}`}
+            className={cn(
+              'flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded border font-mono text-sm font-bold tracking-wider transition-all',
+              'disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer',
+              btnClass
+            )}
+          >
+            <Zap size={14} />
+            {state.status === 'running' ? 'CRACKING...' : 'RUN CRACKER'}
+          </button>
+          {state.status === 'running' && (
+            <button
+              onClick={stopCracking}
+              data-testid={`btn-stop-${variant}`}
+              className="px-3 py-2.5 rounded border border-red-500/30 bg-red-500/10 text-red-400 hover:bg-red-500/20 transition-colors cursor-pointer"
+            >
+              <Square size={14} />
+            </button>
+          )}
+        </div>
+
+        {/* Live Stats */}
+        {state.status === 'running' && state.stats && (
+          <div className="rounded border border-amber-500/20 bg-amber-500/5 p-3 flex flex-col gap-2">
+            {/* Stage bar */}
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] text-amber-400 font-mono font-bold tracking-widest">
+                {state.stats.stageName}
+              </span>
+              <div className="flex-1 h-1 bg-background rounded-full overflow-hidden">
+                <div
+                  className={cn('h-full transition-all',
+                    state.stats.stageId === 1 ? 'bg-cyan-400' :
+                    state.stats.stageId === 2 ? 'bg-amber-400' :
+                    state.stats.stageId === 3 ? 'bg-violet-400' : 'bg-red-400'
+                  )}
+                  style={{ width: `${(state.stats.stageId / 4) * 100}%` }}
+                />
+              </div>
+              <span className="text-[10px] text-muted-foreground">{state.stats.stageId}/4</span>
+            </div>
+            {/* Current guess */}
+            <div className="flex items-center gap-2 bg-background rounded px-2 py-1.5">
+              <span className="text-muted-foreground text-xs">&gt;</span>
+              <span className={cn('font-mono text-sm font-bold truncate flex-1', isCyan ? 'text-cyan-400' : 'text-violet-400')}>
+                {state.stats.currentGuess || '...'}
+              </span>
+            </div>
+            {/* Metrics */}
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div>
+                <div className="text-[9px] text-muted-foreground">ATTEMPTS</div>
+                <div className="font-mono text-xs font-bold">{state.stats.attempts.toLocaleString()}</div>
+              </div>
+              <div>
+                <div className="text-[9px] text-muted-foreground">SPEED</div>
+                <div className="font-mono text-xs font-bold text-amber-400">
+                  {Math.floor(state.stats.attempts / Math.max(0.001, state.stats.elapsedMs / 1000)).toLocaleString()} H/s
+                </div>
+              </div>
+              <div>
+                <div className="text-[9px] text-muted-foreground">ELAPSED</div>
+                <div className="font-mono text-xs font-bold">{(state.stats.elapsedMs / 1000).toFixed(2)}s</div>
+              </div>
+            </div>
           </div>
+        )}
+
+        {/* Cracked Result */}
+        {state.status === 'cracked' && state.result && (
+          <div className="rounded border border-emerald-500/40 bg-emerald-500/5 p-4 flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 size={16} className="text-emerald-400" />
+              <span className="text-emerald-400 font-mono text-xs font-bold tracking-widest">PLAINTEXT RECOVERED</span>
+            </div>
+            <div className="bg-background rounded px-4 py-3 text-center">
+              <span className="font-mono text-2xl font-bold text-emerald-300 tracking-wider">
+                {state.result.plaintext}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="bg-background/60 rounded px-2 py-1.5">
+                <div className="text-[9px] text-muted-foreground mb-0.5">STAGE</div>
+                <div className="font-mono font-bold text-emerald-400">{state.result.stageName}</div>
+              </div>
+              <div className="bg-background/60 rounded px-2 py-1.5">
+                <div className="text-[9px] text-muted-foreground mb-0.5">TIME</div>
+                <div className="font-mono font-bold">{(state.result.elapsedMs / 1000).toFixed(3)}s</div>
+              </div>
+              <div className="bg-background/60 rounded px-2 py-1.5 col-span-2">
+                <div className="text-[9px] text-muted-foreground mb-0.5">ATTEMPTS</div>
+                <div className="font-mono font-bold">{state.result.attempts.toLocaleString()}</div>
+              </div>
+            </div>
+            <div className="text-[10px] text-muted-foreground bg-background/40 rounded px-2 py-1.5">
+              <span className="text-amber-400 font-bold">Exploit: </span>{state.result.stageDesc}
+            </div>
+          </div>
+        )}
+
+        {/* Failed */}
+        {state.status === 'failed' && (
+          <div className="rounded border border-red-500/30 bg-red-500/5 p-3 flex items-start gap-2">
+            <AlertCircle size={14} className="text-red-400 mt-0.5 shrink-0" />
+            <div className="text-xs">
+              <div className="text-red-400 font-bold font-mono">NOT IN SEARCH SPACE</div>
+              <div className="text-muted-foreground mt-1">
+                Input exceeds dictionary and brute-force search limits. Try a shorter or simpler text (common words, 1–5 chars, alphanumeric).
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function HashCracker() {
+  return (
+    <div className="flex flex-col gap-6 p-6 max-w-6xl mx-auto">
+      {/* Header */}
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center gap-3">
+          <Crosshair size={22} className="text-cyan-400" />
+          <h1 className="font-mono text-2xl font-bold tracking-widest">HASH CRACKER</h1>
+        </div>
+        <p className="text-sm text-muted-foreground max-w-2xl">
+          Type any text — it is hashed live via WebCrypto. Hit Run Cracker to launch the combined
+          attack engine: dictionary, brute force a–z, alphanumeric, and extended charset stages run
+          in sequence until the plaintext is recovered or the search space is exhausted.
+        </p>
+        <div className="flex items-center gap-4 mt-1 text-[11px] text-muted-foreground font-mono">
+          <span>MAX INPUT: {MAX_CHARS} CHARS</span>
+          <span className="text-border">|</span>
+          <span>4 ATTACK STAGES</span>
+          <span className="text-border">|</span>
+          <span>ALL COMPUTATION IN-BROWSER</span>
+        </div>
+      </div>
+
+      {/* Two panels */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <CrackerPanel variant="SHA-256" />
+        <CrackerPanel variant="SHA-512" />
+      </div>
+
+      {/* How it works */}
+      <div className="rounded border border-border/40 bg-background/40 p-4">
+        <div className="text-xs font-mono text-muted-foreground font-bold tracking-widest mb-3">HOW THE ENGINE WORKS</div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {[
+            { stage: '01', name: 'DICTIONARY', color: 'text-cyan-400', desc: '200+ common passwords, words, and crypto terms' },
+            { stage: '02', name: 'BRUTE a–z', color: 'text-amber-400', desc: 'All lowercase strings up to 5 characters' },
+            { stage: '03', name: 'BRUTE ALNUM', color: 'text-violet-400', desc: 'Letters + digits up to 4 characters' },
+            { stage: '04', name: 'BRUTE EXT', color: 'text-red-400', desc: 'Extended charset with symbols up to 3 chars' },
+          ].map(s => (
+            <div key={s.stage} className="flex flex-col gap-1">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[9px] font-mono text-muted-foreground">{s.stage}</span>
+                <span className={cn('text-[10px] font-mono font-bold', s.color)}>{s.name}</span>
+              </div>
+              <p className="text-[10px] text-muted-foreground">{s.desc}</p>
+            </div>
+          ))}
         </div>
       </div>
     </div>

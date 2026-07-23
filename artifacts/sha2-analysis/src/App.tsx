@@ -10,6 +10,7 @@ import { PreimageResistance } from '@/pages/PreimageResistance';
 import { MerkleDamgard } from '@/pages/MerkleDamgard';
 import { TimingAttacks } from '@/pages/TimingAttacks';
 import { Quantum } from '@/pages/Quantum';
+import HashCracker from '@/pages/HashCracker';
 
 const queryClient = new QueryClient();
 
@@ -17,6 +18,7 @@ function Router() {
   return (
     <Switch>
       <Route path="/" component={Dashboard} />
+      <Route path="/cracker" component={HashCracker} />
       <Route path="/length-extension" component={LengthExtension} />
       <Route path="/birthday" component={BirthdayBound} />
       <Route path="/preimage" component={PreimageResistance} />

@@ -1,11 +1,12 @@
 import { Link, useLocation } from "wouter";
 import { cn } from "@/lib/utils";
-import { Activity, Box, Clock, Fingerprint, Network, Shield, Zap } from "lucide-react";
+import { Activity, Box, Clock, Fingerprint, Network, Shield, Zap, Crosshair } from "lucide-react";
 
 export function Layout({ children }: { children: React.ReactNode }) {
   const [location] = useLocation();
 
   const navItems = [
+    { href: "/cracker", label: "Hash Cracker", icon: <Crosshair size={18} /> },
     { href: "/", label: "Dashboard", icon: <Network size={18} /> },
     { href: "/length-extension", label: "Length Extension", icon: <Box size={18} /> },
     { href: "/birthday", label: "Birthday Bound", icon: <Activity size={18} /> },

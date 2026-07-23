@@ -11,6 +11,7 @@ import { MerkleDamgard } from '@/pages/MerkleDamgard';
 import { TimingAttacks } from '@/pages/TimingAttacks';
 import { Quantum } from '@/pages/Quantum';
 import HashCracker from '@/pages/HashCracker';
+import RngAttack from '@/pages/RngAttack';
 
 const queryClient = new QueryClient();
 
@@ -25,6 +26,7 @@ function Router() {
       <Route path="/merkle-damgard" component={MerkleDamgard} />
       <Route path="/timing" component={TimingAttacks} />
       <Route path="/quantum" component={Quantum} />
+      <Route path="/rng-attack" component={RngAttack} />
       <Route component={NotFound} />
     </Switch>
   );

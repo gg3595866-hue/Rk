@@ -1,0 +1,27 @@
+kind = "web"
+previewPath = "/"
+title = "SHA-2 Cryptanalysis Engine"
+version = "1.0.0"
+id = "artifacts/sha2-analysis"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 21102
+
+[services.development]
+run = "pnpm --filter @workspace/sha2-analysis run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/sha2-analysis", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/sha2-analysis/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "21102"
+BASE_PATH = "/"
